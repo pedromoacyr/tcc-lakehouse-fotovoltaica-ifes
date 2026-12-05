@@ -43,7 +43,7 @@ Os notebooks 01 a 10 formam o pipeline. Os notebooks 11 a 14 executam a avaliaç
 
 ## Como executar
 
-1. Crie no Unity Catalog o catálogo `fotovoltaica_ifes`, com os esquemas `bronze`, `silver`, `gold` e `teste_parecer` (este último usado só pelos notebooks 12 e 13), e os volumes `bronze.landing_usina`, `bronze.landing_incidencia_solar` e `gold.graficos_tcc`.
+1. Crie no Unity Catalog o catálogo `fotovoltaica_ifes`, com os esquemas `bronze`, `silver`, `gold` e `testes_avaliacao` (este último usado só pelos notebooks 12 e 13), e os volumes `bronze.landing_usina`, `bronze.landing_incidencia_solar` e `gold.graficos_tcc`.
 2. Deposite o arquivo de medições `medicoes_usina.zip` em `/Volumes/fotovoltaica_ifes/bronze/landing_usina/`.
 3. Importe os notebooks no workspace (*Import* > *File*) e execute-os na ordem acima. O trabalho usou o Databricks Free Edition, com compute serverless.
 
