@@ -576,8 +576,9 @@ for az, naz in [(355, "5 graus a oeste"), (350, "10 graus a oeste")]:
     geo.append({"variante": "perez_dni_dhi_nasa", "inclinacao_graus": 15, "azimute_graus": az, "orientacao": naz,
                 **avalia(poa_fixa(15, az, ih.dni_wh_m2.values, ih.dhi_wh_m2.values))})
 eb = pvlib.irradiance.erbs(ih.ghi_wh_m2.values, spos.zenith.values, tm.dayofyear)
-geo.append({"variante": "perez_erbs_sobre_ghi_nasa", "inclinacao_graus": 15, "azimute_graus": 0, "orientacao": "norte",
-            **avalia(poa_fixa(15, 0, np.nan_to_num(np.asarray(eb["dni"], float)), np.nan_to_num(np.asarray(eb["dhi"], float))))})
+az_p = float(U2.azimute_modulos_graus)
+geo.append({"variante": "perez_erbs_sobre_ghi_nasa", "inclinacao_graus": 15, "azimute_graus": az_p, "orientacao": "modelo principal",
+            **avalia(poa_fixa(15, az_p, np.nan_to_num(np.asarray(eb["dni"], float)), np.nan_to_num(np.asarray(eb["dhi"], float))))})
 geo = pd.DataFrame(geo)
 spark.createDataFrame(geo).write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(f"{GOLD}.avaliacao_geometria")
 display(geo.round(3))
@@ -713,6 +714,20 @@ for _, r_ in an.iterrows():
         "Leituras com flag_potencia_acima_nominal no canal do rastreador, antes ou depois de 03/03/2021")
 reg("orcamento_perdas", "cc_mais_faiman_mais_tolerancia_razao", med_.sum() / (ecf * np.where(rast_, (245 + 5) / 245, 1.03)).sum(), len(inc),
     "Razao de somas com potencia CC, temperatura de Faiman e tolerancia no limite superior, todas as horas incluidas")
+
+# 10.9 Razao com a irradiacao do INMET e com o NASA POWER fora do periodo anomalo da estacao (mesmas canal-horas)
+fi = spark.sql(f"""SELECT sum(energia_medida_wh) / sum(energia_esperada_wh) nasa, sum(energia_medida_wh) / sum(esperada_inmet_noct_wh) inmet, count(*) n
+    FROM {GOLD}.fato_energia_canal_hora WHERE incluir_aderencia AND esperada_inmet_noct_wh IS NOT NULL
+    AND NOT (year(hora_local) = 2021 AND month(hora_local) BETWEEN 5 AND 8)""").toPandas().iloc[0]
+reg("validacao_inmet", "razao_inmet_sem_mai_ago_2021", fi.inmet, fi.n, "Razao de somas com a energia esperada calculada com a irradiacao do INMET, fora de mai-ago/2021")
+reg("validacao_inmet", "razao_nasa_mesmas_horas_sem_mai_ago_2021", fi.nasa, fi.n, "Razao de somas com o NASA POWER nas mesmas canal-horas")
+# 10.10 Razao por canal no periodo e energia esperada com o Atlas no agregado
+pc = inc.groupby("id_equipamento").agg(m=("energia_medida_wh", "sum"), e=("energia_esperada_wh", "sum"), n=("energia_medida_wh", "size"))
+for c_, r_ in pc.iterrows():
+    reg("canais", f"razao_{c_}", r_.m / r_.e, r_.n, "Razao de somas por canal, canal-horas incluidas")
+at = spark.table(f"{GOLD}.energia_esperada_atlas_mes").toPandas()
+reg("atlas", "razao_agregada", (at.dias_com_canal_completo * at.energia_medida_kwh_dia).sum() / (at.dias_com_canal_completo * at.energia_esperada_atlas_kwh_dia).sum(),
+    int(at.dias_com_canal_completo.sum()), "Razao entre energia medida e esperada com a climatologia do Atlas, ponderada pelos dias com todos os canais completos")
 
 ver = pd.DataFrame(V)
 spark.createDataFrame(ver).write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(f"{GOLD}.avaliacao_verificacoes")
