@@ -20,7 +20,9 @@
 # MAGIC   series, verificacao das fontes, efeito das decisoes de preparacao,
 # MAGIC   quarentena diurna e noturna, estados do rastreador, PR e Atlas);
 # MAGIC - verificacoes do nivel da razao (relogio, geometria, Erbs, canais fixos,
-# MAGIC   bootstrap em blocos de 7 dias, clipping, temperatura com vento e orcamento de perdas).
+# MAGIC   bootstrap em blocos de 7 dias, clipping, temperatura com vento e orcamento de perdas);
+# MAGIC - sensibilidade da correlacao a erros de nivel e de forma, nas mesmas horas,
+# MAGIC   e decomposicao do erro quadratico medio de Murphy (1988).
 # MAGIC
 # MAGIC Todas as tabelas de saida comecam com `avaliacao_` na gold e alimentam as
 # MAGIC figuras do notebook 10 e os numeros do texto.
@@ -728,6 +730,46 @@ for c_, r_ in pc.iterrows():
 at = spark.table(f"{GOLD}.energia_esperada_atlas_mes").toPandas()
 reg("atlas", "razao_agregada", (at.dias_com_canal_completo * at.energia_medida_kwh_dia).sum() / (at.dias_com_canal_completo * at.energia_esperada_atlas_kwh_dia).sum(),
     int(at.dias_com_canal_completo.sum()), "Razao entre energia medida e esperada com a climatologia do Atlas, ponderada pelos dias com todos os canais completos")
+
+# 11) Correlacao: sensibilidade a erros de nivel e de forma (Secoes 2.3 e 4.3.3)
+# Mesmas horas pareadas da base horaria (secao 2): energia da usina = soma das canal-horas incluidas
+hp = ch[ch.incluir_aderencia & ch.hora_local.isin(par.hora_local)].copy()
+hp["m_a"] = np.where(hp.id_equipamento.str.endswith("-A"), hp.energia_medida_wh, 0.0)
+hp["e_ghi"] = hp.energia_esperada_wh * hp.ghi_wh_m2 / hp.poa_wh_m2.where(hp.poa_wh_m2 > 0)
+ag = hp.groupby("hora_local")[["energia_medida_wh", "m_a", "energia_esperada_wh", "e_ghi"]].sum()
+assert len(ag) == met[0]["n"] and abs(np.corrcoef(ag.energia_medida_wh, ag.energia_esperada_wh)[0, 1] - met[0]["correlacao"]) < 1e-9
+for nome, cm, ce, desc in [("modelo_principal", "energia_medida_wh", "energia_esperada_wh", "modelo principal"),
+                           ("so_canal_a_medido", "m_a", "energia_esperada_wh", "energia medida so do canal A; esperada de todos os modulos"),
+                           ("ghi_no_lugar_da_poa", "energia_medida_wh", "e_ghi", "esperada reescalada por GHI/POA (temperatura de celula mantida)"),
+                           ("esperada_vezes_0_95", "energia_medida_wh", None, "esperada multiplicada por 0,95 (erro de escala, como a premissa CC x CA)")]:
+    e_ = ag.energia_esperada_wh * 0.95 if ce is None else ag[ce]
+    reg("correlacao_sensibilidade", f"r_horas_pareadas_{nome}", np.corrcoef(ag[cm], e_)[0, 1], len(ag),
+        f"Correlacao horaria entre energia medida e esperada da usina nas horas pareadas: {desc}")
+    reg("correlacao_sensibilidade", f"razao_horas_pareadas_{nome}", ag[cm].sum() / e_.sum(), len(ag), f"Razao de somas nas mesmas horas: {desc}")
+# canais do rastreador (mesmos recortes da secao 8.4)
+for nome, msk in [("rastreador_principal", ia & rast), ("rastreador_sem_excluir_travado", sem_trat & rast)]:
+    reg("correlacao_sensibilidade", f"r_canal_hora_{nome}", np.corrcoef(hc.energia_medida_wh[msk], hc.energia_esperada_wh[msk])[0, 1], int(msk.sum()),
+        "Correlacao por canal-hora nos canais do rastreador (mesmo recorte da razao da secao 8.4)")
+# alinhamento: correlacao e razoes de manha e tarde entre 0 e -15 minutos (tabela avaliacao_alinhamento)
+for k in [0, -5, -10, -15]:
+    a_ = ali[ali.deslocamento_min == k].iloc[0]
+    reg("correlacao_sensibilidade", f"r_alinhamento_{abs(k)}min", a_.correlacao, a_.n, f"Correlacao por canal-hora dos modulos fixos com deslocamento de {k} min (secao 5)")
+# decomposicao de Murphy (1988): RMSE^2 = MBE^2 + (s_m - s_e)^2 + 2 s_m s_e (1 - r), desvios-padrao com divisor n
+for nome, cm in [("modelo_principal", "energia_medida_wh"), ("so_canal_a_medido", "m_a")]:
+    m_, e_ = ag[cm].values, ag.energia_esperada_wh.values
+    r_ = np.corrcoef(m_, e_)[0, 1]; sm_, se_ = m_.std(), e_.std(); mse_ = ((m_ - e_) ** 2).mean()
+    partes = {"vies": (m_ - e_).mean() ** 2, "dispersao": (sm_ - se_) ** 2, "correlacao": 2 * sm_ * se_ * (1 - r_)}
+    assert abs(sum(partes.values()) - mse_) / mse_ < 1e-9
+    for parte, v_ in partes.items():
+        reg("decomposicao_murphy", f"horas_pareadas_{nome}_fracao_{parte}", v_ / mse_, len(ag), "Fracao do quadrado do RMSE horario (horas pareadas) na parcela indicada")
+# base mensal: correlacao dominada pela cobertura (numero de canal-horas incluidas no mes)
+reg("correlacao_sensibilidade", "r_mensal", np.corrcoef(mm.energia_medida_kwh, mm.energia_esperada_kwh)[0, 1], len(mm), "Correlacao mensal (Tabela de erros)")
+reg("correlacao_sensibilidade", "r_mensal_esperada_x_canal_horas", np.corrcoef(mm.energia_esperada_kwh, mm.canal_horas_incluidas)[0, 1], len(mm),
+    "Correlacao entre a energia esperada mensal e o numero de canal-horas incluidas no mes")
+reg("correlacao_sensibilidade", "r_mensal_por_canal_hora", np.corrcoef(mm.energia_medida_kwh / mm.canal_horas_incluidas, mm.energia_esperada_kwh / mm.canal_horas_incluidas)[0, 1],
+    len(mm), "Correlacao mensal com as energias divididas pelas canal-horas incluidas")
+reg("correlacao_sensibilidade", "canal_horas_mes_min", mm.canal_horas_incluidas.min(), len(mm), "Menor numero de canal-horas incluidas num mes da base mensal")
+reg("correlacao_sensibilidade", "canal_horas_mes_max", mm.canal_horas_incluidas.max(), len(mm), "Maior numero de canal-horas incluidas num mes da base mensal")
 
 ver = pd.DataFrame(V)
 spark.createDataFrame(ver).write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(f"{GOLD}.avaliacao_verificacoes")
