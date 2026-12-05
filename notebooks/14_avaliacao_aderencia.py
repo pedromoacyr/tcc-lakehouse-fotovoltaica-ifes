@@ -18,7 +18,9 @@
 # MAGIC   sujidade (dias desde a ultima chuva) e disponibilidade diurna;
 # MAGIC - verificacoes complementares citadas no texto (convencao de tempo das
 # MAGIC   series, verificacao das fontes, efeito das decisoes de preparacao,
-# MAGIC   quarentena diurna e noturna, estados do rastreador, PR e Atlas).
+# MAGIC   quarentena diurna e noturna, estados do rastreador, PR e Atlas);
+# MAGIC - verificacoes do nivel da razao (relogio, geometria, Erbs, canais fixos,
+# MAGIC   bootstrap em blocos de 7 dias, clipping, temperatura com vento e orcamento de perdas).
 # MAGIC
 # MAGIC Todas as tabelas de saida comecam com `avaliacao_` na gold e alimentam as
 # MAGIC figuras do notebook 10 e os numeros do texto.
@@ -151,7 +153,8 @@ saida["recortes"] = rec.round(4).to_dict("records")
 # MAGIC %md
 # MAGIC ## 4) Validacao da irradiancia: NASA POWER x INMET A612
 # MAGIC Horas com as duas fontes acima de 50 Wh/m²; dias com todas as horas de sol
-# MAGIC registradas no INMET; mensal pela media diaria desses dias. A
+# MAGIC registradas no INMET; mensal pela media diaria desses dias. As bases
+# MAGIC horaria e diaria sao repetidas sem maio a agosto de 2021 (anomalia da estacao). A
 # MAGIC climatologia do Atlas (global horizontal) entra como terceira referencia.
 
 # COMMAND ----------
@@ -165,6 +168,11 @@ sol = ir2[ir2.ghi_ceu_claro_wh_m2 > 0]
 g = sol.groupby("data").agg(nasa=("ghi_wh_m2", "sum"), inmet=("ghi_inmet_wh_m2", "sum"), n=("ghi_wh_m2", "size"), ni=("ghi_inmet_wh_m2", "count"))
 g = g[g.ni == g.n]
 val.append(erros(g.inmet.values, g.nasa.values, "NASA x INMET diaria (dias completos no INMET)"))
+ANOM = ["2021-05", "2021-06", "2021-07", "2021-08"]  # periodo anomalo da estacao (Secao 4.3.6)
+vh2 = vh[~vh.hora_local.dt.strftime("%Y-%m").isin(ANOM)]
+val.append(erros(vh2.ghi_inmet_wh_m2.values, vh2.ghi_wh_m2.values, "NASA x INMET horaria (ambas > 50 Wh/m2), sem mai-ago/2021"))
+g2 = g[~g.index.strftime("%Y-%m").isin(ANOM)]
+val.append(erros(g2.inmet.values, g2.nasa.values, "NASA x INMET diaria (dias completos no INMET), sem mai-ago/2021"))
 val_df = pd.DataFrame(val)
 gm = g.groupby(g.index.to_period("M")).agg(nasa=("nasa", "mean"), inmet=("inmet", "mean"), dias=("n", "size"))
 gm["razao_nasa_inmet"] = gm.nasa / gm.inmet
@@ -423,6 +431,187 @@ a = cl[(cl.fonte == "atlas_labren_2017") & (cl.camada == "global_horizontal")].s
 nclim = cl[(cl.fonte == "nasa_power_2001_2020") & (cl.camada == "global_horizontal")].set_index("mes").valor_kwh_m2_dia
 reg("atlas", "dif_mensal_maxima_pct", ((a / nclim - 1).abs() * 100).max(), 12, "Maior diferenca mensal absoluta entre Atlas e climatologia NASA (%)")
 reg("atlas", "dif_media_anual_pct", (a.mean() / nclim.mean() - 1) * 100, 12, "Diferenca entre as medias anuais (%)")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## 9) Verificacoes do nivel da razao, da geometria, da sazonalidade e do clipping
+# MAGIC Acrescenta a `avaliacao_verificacoes`: teste do relogio, canais fixos entre si,
+# MAGIC rastreador contra a media dos fixos, bootstrap em blocos de 7 dias, clipping nas
+# MAGIC horas de alta irradiacao, modelos de temperatura com vento (Faiman e SAPM),
+# MAGIC cenarios do orcamento de perdas e limite fisico do INMET em mai-ago/2021.
+# MAGIC Grava tambem `avaliacao_geometria` (inclinacao, azimute e decomposicao de Erbs,
+# MAGIC modulos fixos) e `avaliacao_canal_estacao` (razao por canal e por estacao).
+
+# COMMAND ----------
+
+rng2 = np.random.default_rng(20261204)
+de2 = spark.table(f"{GOLD}.dim_equipamento").toPandas().set_index("id_equipamento")
+
+# 9.1 Teste do relogio: instante de coleta (nome do arquivo) - horario de reporte do equipamento
+rel = spark.sql(f"""SELECT (unix_timestamp(instante_coleta_local) - unix_timestamp(reporting_time_equipamento_local)) / 60 d
+                    FROM {GOLD}.fato_potencia_5min WHERE canal = 'A' AND potencia_w > 0
+                    AND NOT flag_horario_reporte_congelado AND instante_coleta_local < '2021-10-01'""").toPandas().d.astype(float)
+for q in [10, 50, 90]:
+    reg("relogio", f"coleta_menos_reporte_p{q}_min", np.percentile(rel, q), len(rel),
+        "Instante de coleta (nome do arquivo) menos horario de reporte, canal A ativo, sem reporte congelado, antes de out/2021 (min)")
+
+# 9.2 Canais fixos entre si e rastreador contra a media dos fixos (energia por Wp)
+hc2 = ch[ch.hora_completa & ~ch.canal_sem_geracao_no_dia & (ch.poa_wh_m2 >= 50)].copy()
+hc2["ewp"] = hc2.energia_medida_wh / hc2.id_equipamento.map(de2.potencia_nominal_modulo_wp)
+pf = hc2[hc2.estrutura == "fixa"].pivot_table(index="hora_local", columns="id_equipamento", values="ewp").dropna()
+for c_, v_ in (pf.sum() / pf.sum().mean()).items():
+    reg("canais_fixos", f"energia_por_wp_relativa_{c_}", v_, len(pf), "Energia por Wp do canal / media dos 4 canais fixos, horas com os 4 completos")
+er2 = spark.table(f"{GOLD}.estado_rastreador_dia").toPandas(); er2["data"] = pd.to_datetime(er2.data)
+dias_par = er2[(er2.estado == "parado_referencia") & ~er2.estado_inferido].data
+hp = hc2[hc2.hora_local.dt.normalize().isin(dias_par)]
+fxm = hp[hp.estrutura == "fixa"].groupby("hora_local").ewp.mean()
+ra_ = hp[hp.id_equipamento == "403000261021-A"].set_index("hora_local").ewp
+jj = pd.concat([fxm.rename("f"), ra_.rename("r")], axis=1, sort=True).dropna()
+reg("rastreador", "parado_canal_a_sobre_media_fixos_por_wp", jj.r.sum() / jj.f.sum(), len(jj),
+    "Dias classificados como parado na referencia: energia por Wp do canal A do rastreador / media dos fixos")
+
+# 9.3 Bootstrap em blocos de 7 dias (alem do diario das secoes 1 e 3)
+def ic_blocos(df, col="energia_esperada_wh", B=1000, bloco=7):
+    d = df.groupby(df.hora_local.dt.normalize())[["energia_medida_wh", col]].sum().sort_index()
+    m, e = d.energia_medida_wh.values, d[col].values; n = len(d); nb = int(np.ceil(n / bloco))
+    st = rng2.integers(0, n - bloco + 1, (B, nb))
+    idx = (st[:, :, None] + np.arange(bloco)[None, None, :]).reshape(B, -1)[:, :n]
+    bt = m[idx].sum(1) / e[idx].sum(1)
+    return m.sum() / e.sum(), np.percentile(bt, 2.5), np.percentile(bt, 97.5), len(df), n
+inc["estacao"] = inc.hora_local.dt.month.map(EST)
+for nome, s_ in [("todas_todo_periodo", inc), ("fixa_todo_periodo", inc[inc.estrutura == "fixa"])] + \
+        [(f"{es}_{est}", inc[(inc.estacao == est) & ((inc.estrutura == "fixa") if es == "fixa" else True)]) for es in ["todas", "fixa"] for est in ["verao", "outono", "inverno", "primavera"]]:
+    r_, lo, hi, n_, nd = ic_blocos(s_)
+    reg("bootstrap_blocos_7d", f"{nome}_razao", r_, n_, "Razao de somas"); reg("bootstrap_blocos_7d", f"{nome}_ic95_inf", lo, nd, "IC 95% por bootstrap em blocos de 7 dias consecutivos")
+    reg("bootstrap_blocos_7d", f"{nome}_ic95_sup", hi, nd, "IC 95% por bootstrap em blocos de 7 dias consecutivos")
+
+# 9.4 Razao por canal e por estacao
+ce = inc.groupby(["id_equipamento", "estacao"]).agg(medida=("energia_medida_wh", "sum"), esperada=("energia_esperada_wh", "sum"), n_canal_horas=("energia_medida_wh", "size")).reset_index()
+ce["razao_somas"] = ce.medida / ce.esperada
+spark.createDataFrame(ce).write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(f"{GOLD}.avaliacao_canal_estacao")
+
+# 9.5 Clipping nas horas com POA >= 800 Wh/m2 e histograma das leituras altas
+cl2 = spark.sql(f"""WITH h AS (SELECT id_equipamento, hora_local FROM {GOLD}.fato_energia_canal_hora WHERE incluir_aderencia AND poa_wh_m2 >= 800)
+    SELECT e.estrutura, count(*) n, count_if(p.potencia_w >= 250) ge250, count_if(p.potencia_w >= 265) ge265, max(p.potencia_w) mx
+    FROM {GOLD}.fato_potencia_5min p JOIN h ON p.id_equipamento = h.id_equipamento AND date_trunc('hour', p.instante_coleta_local) = h.hora_local
+    JOIN {GOLD}.dim_equipamento e ON e.id_equipamento = p.id_equipamento GROUP BY 1""").toPandas()
+for _, r_ in cl2.iterrows():
+    reg("clipping", f"{r_.estrutura}_horas_poa800_frac_ge250", r_.ge250 / r_.n, r_.n, "Fracao das leituras de 5 min >= 250 W nas horas incluidas com POA >= 800 Wh/m2")
+    reg("clipping", f"{r_.estrutura}_horas_poa800_frac_ge265", r_.ge265 / r_.n, r_.n, "Fracao das leituras de 5 min >= 265 W nas mesmas horas")
+    reg("clipping", f"{r_.estrutura}_horas_poa800_max_w", r_.mx, r_.n, "Maior leitura nessas horas (W)")
+hist = spark.sql(f"""SELECT cast(floor(potencia_w / 5) * 5 AS INT) faixa, count(*) n FROM {GOLD}.fato_potencia_5min p
+    JOIN {GOLD}.dim_equipamento e USING (id_equipamento) WHERE e.estrutura = 'fixa' AND potencia_w >= 230 GROUP BY 1 ORDER BY 1""").toPandas()
+for _, r_ in hist.iterrows():
+    reg("clipping", f"fixos_histograma_{int(r_.faixa)}w", r_.n, r_.n, "Leituras dos canais fixos na faixa de 5 W que comeca neste valor")
+
+# 9.6 Temperatura de celula com vento e cenarios do orcamento de perdas
+gpoa, ta_, ws_ = inc.poa_wh_m2.values, inc.temperatura_ar_c.values, inc.vento_2m_m_s.values
+gam = inc.id_equipamento.map(de2.coef_temp_potencia_pct_c).values
+fat0 = 1 + gam * (inc.temperatura_celula_noct_c.values - 25) / 100
+modelos = {"faiman": np.asarray(pvlib.temperature.faiman(gpoa, ta_, ws_), float),
+           "sapm_rack_aberto": np.asarray(pvlib.temperature.sapm_cell(gpoa, ta_, ws_, **pvlib.temperature.TEMPERATURE_MODEL_PARAMETERS["sapm"]["open_rack_glass_polymer"]), float)}
+med_, e0_ = inc.energia_medida_wh.values, inc.energia_esperada_wh.values
+ver_, inv_ = (inc.estacao == "verao").values, (inc.estacao == "inverno").values
+for k_, tc_ in modelos.items():
+    e_ = e0_ * (1 + gam * (tc_ - 25) / 100) / fat0
+    reg("temperatura", f"{k_}_tc_media_c", tc_.mean(), len(inc), "Temperatura de celula media nas canal-horas incluidas (vento a 2 m do NASA POWER)")
+    reg("temperatura", f"{k_}_razao", med_.sum() / e_.sum(), len(inc), "Razao de somas com esta temperatura de celula")
+    reg("temperatura", f"{k_}_razao_verao", med_[ver_].sum() / e_[ver_].sum(), ver_.sum(), "Razao no verao")
+    reg("temperatura", f"{k_}_razao_inverno", med_[inv_].sum() / e_[inv_].sum(), inv_.sum(), "Razao no inverno")
+fT = (1 + gam * (modelos["faiman"] - 25) / 100) / fat0
+rast_ = (inc.estrutura == "rastreador").values
+e275 = e0_.copy()
+ri = inc[rast_]; tc275 = ri.temperatura_ar_c.values + (45 - 20) / 800 * ri.poa_wh_m2.values
+e275[rast_] = ri.poa_wh_m2.values * 1.624 * 0.169 * 0.95 * (1 - 0.40 * (tc275 - 25) / 100)
+cen = {"potencia_cc": e0_ / 0.95, "temperatura_faiman": e0_ * fT, "rastreador_modulos_275wp": e275,
+       "cc_mais_faiman": e0_ / 0.95 * fT, "cc_mais_faiman_mais_rastreador_275wp": e275 / 0.95 * fT}
+for k_, e_ in cen.items():
+    reg("orcamento_perdas", f"{k_}_razao", med_.sum() / e_.sum(), len(inc), "Razao de somas no cenario (CC: sem a eficiencia do microinversor; 275 Wp: modulo TP660P-275 no rastreador)")
+    reg("orcamento_perdas", f"{k_}_razao_rastreador", med_[rast_].sum() / e_[rast_].sum(), rast_.sum(), "Razao dos canais do rastreador no cenario")
+etol = e0_ * np.where(rast_, (245 + 5) / 245, 1.03)
+reg("orcamento_perdas", "tolerancia_limite_superior_razao", med_.sum() / etol.sum(), len(inc),
+    "Razao com a potencia real no limite superior da tolerancia (fixos +3%, rastreador +5 W sobre 245 Wp)")
+sem_corte = ch[ch.hora_completa & ~ch.canal_sem_geracao_no_dia & ~ch.rastreador_fora_de_operacao_normal & (ch.poa_wh_m2 > 0)]
+reg("orcamento_perdas", "sem_corte_50whm2_razao", sem_corte.energia_medida_wh.sum() / sem_corte.energia_esperada_wh.sum(), len(sem_corte),
+    "Razao com todas as horas completas com POA > 0 (sem o corte de 50 Wh/m2)")
+
+# 9.7 Limite fisico: razao mensal com a irradiacao do INMET em mai-ago/2021
+um = spark.table(f"{GOLD}.gold_incidencia_usina_mes").toPandas()
+for _, r_ in um[(um.ano == 2021) & um.mes.between(5, 8)].iterrows():
+    reg("limite_fisico_inmet", f"razao_inmet_2021_{int(r_.mes):02d}", r_.energia_medida_horas_inmet_kwh / r_.esperada_inmet_kwh, r_.canal_horas_incluidas,
+        "Razao mensal com a energia esperada calculada com a irradiacao do INMET")
+
+# 9.8 Geometria dos modulos fixos e decomposicao de Erbs (pvlib, Perez, temperatura NOCT)
+U2 = spark.table(f"{GOLD}.dim_usina").toPandas().iloc[0]
+ih = spark.table(f"{GOLD}.fato_irradiancia_hora").select("hora_utc", "hora_local", "ghi_wh_m2", "dni_wh_m2", "dhi_wh_m2").toPandas()
+ih["hora_utc"] = pd.to_datetime(ih.hora_utc, utc=True); ih["hora_local"] = pd.to_datetime(ih.hora_local); ih = ih.sort_values("hora_utc")
+tm = pd.DatetimeIndex(ih.hora_utc + pd.Timedelta("30min"))
+spos = pvlib.solarposition.get_solarposition(tm, U2.latitude, U2.longitude, altitude=U2.altitude_m)
+dxt = pvlib.irradiance.get_extra_radiation(tm).values
+am_ = pvlib.atmosphere.get_relative_airmass(spos.apparent_zenith.values)
+def poa_fixa(tilt, az, dni, dhi):
+    r_ = pvlib.irradiance.get_total_irradiance(tilt, az, spos.apparent_zenith.values, spos.azimuth.values, dni, ih.ghi_wh_m2.values, dhi,
+                                               dni_extra=dxt, airmass=am_, albedo=0.25, model="perez")
+    return pd.Series(np.nan_to_num(np.asarray(r_["poa_global"], float)), index=ih.hora_local.values)
+fx2 = inc[inc.estrutura == "fixa"]
+def avalia(poa_s):
+    m_ = fx2.merge(poa_s.rename("poa_n"), left_on="hora_local", right_index=True)
+    p_ = m_.id_equipamento.map
+    tc_ = m_.temperatura_ar_c + (p_(de2.noct_c) - 20) / 800 * m_.poa_n
+    e_ = m_.poa_n * p_(de2.area_modulo_m2) * p_(de2.eficiencia_modulo) * p_(de2.eficiencia_pcu) * (1 + p_(de2.coef_temp_potencia_pct_c) * (tc_ - 25) / 100)
+    h_ = m_.hora_local.dt.hour; es_ = m_.hora_local.dt.month.map(EST); mm = m_.energia_medida_wh
+    q = lambda k: mm[k].sum() / e_[k].sum()
+    return {"razao": q(slice(None)), "razao_manha_ate_10h": q(h_ <= 9), "razao_tarde_desde_14h": q(h_ >= 14),
+            "razao_verao": q(es_ == "verao"), "razao_inverno": q(es_ == "inverno"), "rmse_wh": float(np.sqrt(((mm - e_) ** 2).mean())), "n": len(m_)}
+geo = []
+for tilt in [10, 15, 20, 25]:
+    for az, naz in [(0, "norte"), (345, "15 graus a oeste"), (330, "30 graus a oeste"), (15, "15 graus a leste"), (30, "30 graus a leste")]:
+        geo.append({"variante": "perez_dni_dhi_nasa", "inclinacao_graus": tilt, "azimute_graus": az, "orientacao": naz,
+                    **avalia(poa_fixa(tilt, az, ih.dni_wh_m2.values, ih.dhi_wh_m2.values))})
+eb = pvlib.irradiance.erbs(ih.ghi_wh_m2.values, spos.zenith.values, tm.dayofyear)
+geo.append({"variante": "perez_erbs_sobre_ghi_nasa", "inclinacao_graus": 15, "azimute_graus": 0, "orientacao": "norte",
+            **avalia(poa_fixa(15, 0, np.nan_to_num(np.asarray(eb["dni"], float)), np.nan_to_num(np.asarray(eb["dhi"], float))))})
+geo = pd.DataFrame(geo)
+spark.createDataFrame(geo).write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(f"{GOLD}.avaliacao_geometria")
+display(geo.round(3))
+saida["geometria"] = geo.round(4).to_dict("records")
+
+# 9.9 Rotacao maxima do rastreador: forma do perfil horario rastreador/fixos nos dias classificados como rastreando
+# (perfis normalizados pelas 11h-12h, para separar a forma do nivel absoluto)
+dias_r = er2[(er2.estado == "rastreando") & ~er2.estado_inferido].data
+hr_ = hc2[hc2.hora_local.dt.normalize().isin(dias_r)]
+obs_f = hr_[hr_.estrutura == "fixa"].groupby("hora_local").ewp.mean()
+obs_t = hr_[hr_.id_equipamento == "403000261021-A"].set_index("hora_local").ewp
+ob = pd.concat([obs_t.rename("t"), obs_f.rename("f")], axis=1, sort=True).dropna()
+ob["h"] = ob.index.hour
+perfil_obs = ob.groupby("h").t.sum() / ob.groupby("h").f.sum()
+pf_ = poa_fixa(U2.inclinacao_modulos_graus, U2.azimute_modulos_graus, ih.dni_wh_m2.values, ih.dhi_wh_m2.values)
+hs_ = list(range(7, 17))
+norm = lambda p: p / p.loc[[11, 12]].mean()
+pts = {}
+for ma in [15, 30, 45, 60, 90]:
+    tr_ = pvlib.tracking.singleaxis(spos.apparent_zenith.values, spos.azimuth.values, axis_tilt=U2.rastreador_inclinacao_eixo_graus,
+                                    axis_azimuth=U2.rastreador_azimute_eixo_graus, max_angle=ma, backtrack=False)
+    st_ = np.nan_to_num(np.asarray(tr_["surface_tilt"], float), nan=U2.inclinacao_modulos_graus)
+    sa_ = np.nan_to_num(np.asarray(tr_["surface_azimuth"], float), nan=U2.azimute_modulos_graus)
+    rr_ = pvlib.irradiance.get_total_irradiance(st_, sa_, spos.apparent_zenith.values, spos.azimuth.values, ih.dni_wh_m2.values,
+                                                ih.ghi_wh_m2.values, ih.dhi_wh_m2.values, dni_extra=dxt, airmass=am_, albedo=0.25, model="perez")
+    pt_ = pd.Series(np.nan_to_num(np.asarray(rr_["poa_global"], float)), index=ih.hora_local.values)
+    mm_ = pd.DataFrame({"t": pt_, "f": pf_}).reindex(ob.index)
+    perfil_mod = mm_.groupby(ob.h).t.sum() / mm_.groupby(ob.h).f.sum()
+    d_ = (norm(perfil_mod) - norm(perfil_obs)).loc[hs_]
+    reg("rastreador", f"rotacao_maxima_{ma}_rmse_perfil", float(np.sqrt((d_ ** 2).mean())), len(dias_r),
+        "RMSE entre os perfis horarios (7h-16h) rastreador/fixos modelado e observado, normalizados pelas 11h-12h, dias rastreando")
+    pts[ma] = pt_
+fr_ = (pts[30] / pts[45]).replace([np.inf, -np.inf], np.nan)
+mr_ = (inc.estrutura == "rastreador") & (inc.geometria == "rastreamento")
+f30 = inc.loc[mr_, "hora_local"].map(fr_).fillna(1).values
+e30 = e0_.copy(); e30[mr_.values] = e30[mr_.values] * f30
+reg("orcamento_perdas", "rastreador_rotacao_maxima_30_razao", med_.sum() / e30.sum(), len(inc),
+    "Razao de somas com rotacao maxima de 30 graus nos dias rastreando (esperada reescalada pela POA; temperatura mantida)")
+reg("orcamento_perdas", "rastreador_rotacao_maxima_30_razao_rastreando", med_[mr_.values].sum() / e30[mr_.values].sum(), int(mr_.sum()),
+    "Razao dos canais do rastreador nos dias rastreando, com rotacao maxima de 30 graus")
 
 ver = pd.DataFrame(V)
 spark.createDataFrame(ver).write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(f"{GOLD}.avaliacao_verificacoes")

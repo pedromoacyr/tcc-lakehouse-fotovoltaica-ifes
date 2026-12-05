@@ -26,8 +26,8 @@ ID_USINA = "ifes_campus_vitoria"
 # MAGIC   nao avancou desde a leitura anterior do mesmo microinversor;
 # MAGIC - `flag_reporting_time_divergente`: horario de reporte a mais de 60 min do
 # MAGIC   instante de coleta (inclui o adiantamento de ~3h45 a partir de out/2021);
-# MAGIC - `flag_potencia_no_teto`: potencia >= 265 W, proxima do limite de saida do
-# MAGIC   canal observado nos dados (~272 W), usada para medir *clipping*;
+# MAGIC - `flag_potencia_no_teto`: potencia >= 250 W, a saida continua nominal por canal
+# MAGIC   das versoes de 60 Hz do YC500A (500 W para os dois canais);
 # MAGIC - `flag_potencia_acima_nominal`: potencia acima da nominal do modulo;
 # MAGIC - `flag_canal_sem_modulo`: canal sem modulo conectado (B dos inversores 3 e 4);
 # MAGIC - `flag_temperatura_ausente`.
@@ -48,7 +48,7 @@ SELECT s.id_equipamento, '{ID_USINA}' AS id_usina, s.id_microinversor, s.canal,
        s.reporting_time_local AS reporting_time_equipamento_local,
        coalesce(s.reporting_time_local = s.reporte_anterior, false) AS flag_horario_reporte_congelado,
        coalesce(s.flag_reporting_time_divergente, false) AS flag_reporting_time_divergente,
-       s.potencia_w >= 265 AS flag_potencia_no_teto,
+       s.potencia_w >= 250 AS flag_potencia_no_teto,
        coalesce(s.potencia_w > e.potencia_nominal_modulo_wp, false) AS flag_potencia_acima_nominal,
        e.estrutura = 'sem_modulo' AS flag_canal_sem_modulo,
        s.temperatura_c IS NULL AS flag_temperatura_ausente,

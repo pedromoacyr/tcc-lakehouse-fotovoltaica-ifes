@@ -3,7 +3,7 @@
 # MAGIC # Teste de idempotencia e de carga incremental (esquema de teste)
 # MAGIC
 # MAGIC Demonstra, sem tocar a producao, que a ingestao das medicoes e idempotente e que a carga
-# MAGIC incremental funciona. Tudo roda no esquema `fotovoltaica_ifes.teste_parecer`,
+# MAGIC incremental funciona. Tudo roda no esquema `fotovoltaica_ifes.testes_avaliacao`,
 # MAGIC com pasta de pouso e checkpoint do Auto Loader proprios.
 # MAGIC
 # MAGIC Roteiro:
@@ -24,14 +24,14 @@
 
 import json, os, zipfile, tarfile, io, shutil, time, datetime as dt
 
-ESQ = "fotovoltaica_ifes.teste_parecer"
+ESQ = "fotovoltaica_ifes.testes_avaliacao"
 PROD = "fotovoltaica_ifes.bronze.usina_geracao"
 N = 7
 spark.sql(f"DROP SCHEMA IF EXISTS {ESQ} CASCADE")
 spark.sql(f"CREATE SCHEMA {ESQ} COMMENT 'Esquema descartavel para os testes de idempotencia e de carga incremental'")
 spark.sql(f"CREATE VOLUME {ESQ}.landing")
-POUSO = f"/Volumes/fotovoltaica_ifes/teste_parecer/landing/incremental"
-CKPT = f"/Volumes/fotovoltaica_ifes/teste_parecer/landing/_checkpoint_autoloader"
+POUSO = f"/Volumes/fotovoltaica_ifes/testes_avaliacao/landing/incremental"
+CKPT = f"/Volumes/fotovoltaica_ifes/testes_avaliacao/landing/_checkpoint_autoloader"
 DESTINO = f"{ESQ}.usina_geracao"
 os.makedirs(POUSO, exist_ok=True)
 resultado = []

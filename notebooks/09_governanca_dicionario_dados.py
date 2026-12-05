@@ -45,7 +45,7 @@ D = {
    "id_tempo": "Chave da hora em dim_tempo (yyyyMMddHH).", "temperatura_microinversor_c": "Temperatura reportada pelo microinversor (C).",
    "flag_horario_reporte_congelado": "Horario de reporte igual ao da leitura anterior do mesmo microinversor.",
    "flag_reporting_time_divergente": "Horario de reporte a mais de 60 min do instante de coleta.",
-   "flag_potencia_no_teto": "Potencia >= 265 W (limite de saida do canal); mede clipping.",
+   "flag_potencia_no_teto": "Potencia >= 250 W (saida continua nominal por canal do YC500A de 60 Hz); indica leituras no limite de saida.",
    "flag_potencia_acima_nominal": "Potencia acima da nominal do modulo.", "flag_canal_sem_modulo": "Canal sem modulo conectado.",
    "flag_temperatura_ausente": "Temperatura nao informada."}),
  "gold.fato_irradiancia_hora": ("Irradiancia horaria do NASA POWER (com componentes) e medicao de solo do INMET A612, rotuladas pelo inicio da hora.", {

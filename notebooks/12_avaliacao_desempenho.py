@@ -22,7 +22,7 @@
 # MAGIC    nesta escala de dados (Redondo; Junior, 2025).
 # MAGIC
 # MAGIC Tudo o que e materializado vai para o esquema descartavel
-# MAGIC `fotovoltaica_ifes.teste_parecer`; a producao so e lida.
+# MAGIC `fotovoltaica_ifes.testes_avaliacao`; a producao so e lida.
 
 # COMMAND ----------
 
@@ -33,7 +33,7 @@
 import time, statistics, json, os, glob, io, zipfile
 import pandas as pd
 BRONZE, SILVER, GOLD, TESTE = ("fotovoltaica_ifes.bronze", "fotovoltaica_ifes.silver", "fotovoltaica_ifes.gold",
-                               "fotovoltaica_ifes.teste_parecer")
+                               "fotovoltaica_ifes.testes_avaliacao")
 spark.sql(f"CREATE SCHEMA IF NOT EXISTS {TESTE}")
 RAW = "/Volumes/fotovoltaica_ifes/bronze/landing_usina/raw_csv"
 res = {}

@@ -7,7 +7,7 @@
 # MAGIC propria execucao imprime os valores plotados, para conferencia.
 # MAGIC
 # MAGIC Convencoes: sem titulo interno (o titulo fica na legenda do LaTeX), eixos
-# MAGIC acentuados, irradiancia em W/m² e irradiacao em kWh·m⁻²·dia⁻¹, barras de
+# MAGIC acentuados, irradiacao horaria em Wh/m² e diaria em kWh·m⁻²·dia⁻¹, barras de
 # MAGIC erro = intervalo de confianca de 95% (bootstrap por dia) e n de cada
 # MAGIC barra anotado. Arquivos gravados em `/Volumes/fotovoltaica_ifes/gold/graficos_tcc/`.
 
@@ -102,7 +102,7 @@ ft = fx[fx.estrutura == "todas"]; ff = fx[fx.estrutura == "fixa"]
 barras_ic(ax, ft, "categoria", AZUL, "todos os canais", -0.2); barras_ic(ax, ff, "categoria", LARANJA, "só módulos fixos", 0.2)
 ax.axhline(1, color=CINZA, lw=0.8, ls="--"); ax.set_xticks(range(len(ft)))
 ax.set_xticklabels([c.replace("050", "50").replace("-", "–") for c in ft.categoria])
-ax.set_xlabel("Irradiância no plano dos módulos na hora (W/m²)"); ax.set_ylabel("Razão medida/esperada")
+ax.set_xlabel("Irradiação no plano dos módulos na hora (Wh/m²)"); ax.set_ylabel("Razão medida/esperada")
 ax.set_ylim(0, 1.45); ax.legend(frameon=False, ncol=2, loc="upper left")
 salvar(fig, "04_razao_por_faixa_irradiancia.png")
 conferencia["fig4"] = ft[["categoria", "razao_somas", "n_canal_horas"]].round(3).to_dict("records")
@@ -156,27 +156,34 @@ conferencia["fig6"] = v[["mes_referencia", "nasa", "inmet", "atlas_kwh_m2_dia", 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Figura: comportamento do rastreador por periodo (razao rastreador/fixo por hora)
+# MAGIC ## Figura: comportamento do rastreador por periodo (razao rastreador/fixos por hora)
+# MAGIC Energia por Wp do canal A do rastreador dividida pela media da energia por Wp
+# MAGIC dos canais fixos na mesma hora (horas completas, canais gerando no dia, ao
+# MAGIC menos 3 canais fixos), nos dias com estado classificado (sem heranca).
 
 # COMMAND ----------
 
 rt = spark.sql(f"""
-WITH p AS (SELECT date(instante_coleta_local) data, hour(instante_coleta_local) h, id_equipamento, potencia_w
-           FROM {GOLD}.fato_potencia_5min WHERE id_equipamento IN ('403000261021-A', '403000261629-A'))
-SELECT e.estado, p.h, sum(CASE WHEN id_equipamento = '403000261021-A' THEN potencia_w END) / 245.0
-                      / sum(CASE WHEN id_equipamento = '403000261629-A' THEN potencia_w END) * 275.0 AS razao,
-       count(DISTINCT p.data) dias
-FROM p JOIN {GOLD}.estado_rastreador_dia e USING (data)
-WHERE e.estado IN ('parado_referencia', 'rastreando', 'travado_oeste') AND NOT e.estado_inferido AND p.h BETWEEN 7 AND 16
+WITH c AS (SELECT f.hora_local, date(f.hora_local) data, hour(f.hora_local) h, f.id_equipamento, e.estrutura,
+                  f.energia_medida_wh / e.potencia_nominal_modulo_wp AS ewp
+           FROM {GOLD}.fato_energia_canal_hora f JOIN {GOLD}.dim_equipamento e USING (id_equipamento)
+           WHERE f.hora_completa AND NOT f.canal_sem_geracao_no_dia),
+r AS (SELECT hora_local, data, h, ewp FROM c WHERE id_equipamento = '403000261021-A'),
+x AS (SELECT hora_local, avg(ewp) ewp_fixos, count(*) n_fixos FROM c WHERE estrutura = 'fixa' GROUP BY 1)
+SELECT e.estado, r.h, sum(r.ewp) / sum(x.ewp_fixos) AS razao, count(DISTINCT r.data) dias
+FROM r JOIN x USING (hora_local) JOIN {GOLD}.estado_rastreador_dia e USING (data)
+WHERE x.n_fixos >= 3 AND e.estado IN ('parado_referencia', 'rastreando', 'travado_oeste') AND NOT e.estado_inferido
+  AND r.h BETWEEN 7 AND 16
 GROUP BY 1, 2 ORDER BY 1, 2""").toPandas()
+ndias = spark.sql(f"SELECT estado, count(*) n FROM {GOLD}.estado_rastreador_dia WHERE NOT estado_inferido GROUP BY 1").toPandas().set_index("estado").n
 fig, ax = plt.subplots(figsize=(6.2, 3.6))
 for est, cor, nome in [("parado_referencia", CINZA, "parado na posição de referência"), ("rastreando", VERDE, "rastreando"),
                        ("travado_oeste", LARANJA, "travado voltado para oeste")]:
     s = rt[rt.estado == est]
-    ax.plot(s.h, s.razao, "o-", color=cor, ms=3.5, label=f"{nome} ({int(s.dias.max())} dias)")
+    ax.plot(s.h, s.razao, "o-", color=cor, ms=3.5, label=f"{nome} ({int(ndias[est])} dias classificados)")
 ax.axhline(1, color=CINZA, lw=0.8, ls="--")
 ax.set_xticks(range(7, 17)); ax.set_xticklabels([f"{h}h" for h in range(7, 17)])
-ax.set_xlabel("Hora local"); ax.set_ylabel("Energia por Wp: rastreador / fixo")
+ax.set_xlabel("Hora local"); ax.set_ylabel("Energia por Wp:\nrastreador / média dos fixos")
 ax.legend(frameon=False, fontsize=8)
 salvar(fig, "07_rastreador_por_estado.png")
 conferencia["fig7"] = rt.round(3).to_dict("records")

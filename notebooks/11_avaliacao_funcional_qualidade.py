@@ -11,7 +11,7 @@
 # COMMAND ----------
 
 import json, pandas as pd
-B, S, G, T = "fotovoltaica_ifes.bronze", "fotovoltaica_ifes.silver", "fotovoltaica_ifes.gold", "fotovoltaica_ifes.teste_parecer"
+B, S, G, T = "fotovoltaica_ifes.bronze", "fotovoltaica_ifes.silver", "fotovoltaica_ifes.gold", "fotovoltaica_ifes.testes_avaliacao"
 res = {}
 
 # COMMAND ----------
