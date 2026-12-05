@@ -688,6 +688,32 @@ ib2 = spark.sql(f"""SELECT min(instante_coleta_local) t FROM {SILVER}.usina_gera
 reg("comissionamento", "fixo_403000261629_canal_b_primeira_geracao_aaaammdd", int(pd.Timestamp(ib2).strftime("%Y%m%d")), 1,
     "Data da primeira leitura com potencia > 0 no canal B do microinversor fixo 403000261629 (AAAAMMDD)")
 
+# 10.7 Centroide de ceu claro no plano dos modulos fixos, nos mesmos dias claros da secao 4, por azimute
+loc3 = pvlib.location.Location(U2.latitude, U2.longitude, "Etc/GMT+3", U2.altitude_m)
+cm = {0: [], 350: [], 330: []}
+dias_claros_c = spark.table(f"{GOLD}.avaliacao_centroide_dias_claros").toPandas().data
+for d in pd.to_datetime(dias_claros_c):
+    tt = pd.date_range(d, periods=1440, freq="min", tz="Etc/GMT+3")
+    sp = loc3.get_solarposition(tt); cs = loc3.get_clearsky(tt, model="ineichen", solar_position=sp)
+    m0 = sp.apparent_elevation.idxmax(); h0 = m0.hour + m0.minute / 60
+    hh = np.asarray(tt.hour + tt.minute / 60, float)
+    for az in cm:
+        pp = pvlib.irradiance.get_total_irradiance(15, az, sp.apparent_zenith, sp.azimuth, cs.dni, cs.ghi, cs.dhi,
+                                                   dni_extra=pvlib.irradiance.get_extra_radiation(tt), model="perez").poa_global.fillna(0).clip(lower=0).values
+        cm[az].append(((hh * pp).sum() / pp.sum() - h0) * 60)
+for az, nome in [(0, "norte"), (350, "10_graus_oeste"), (330, "30_graus_oeste")]:
+    reg("centroide_ceu_claro", f"poa_15_graus_{nome}_centroide_menos_meio_dia_min", float(np.median(cm[az])), len(cm[az]),
+        "Mediana, nos dias claros da secao 4, do centroide da irradiancia de ceu claro (Ineichen, Perez) no plano dos fixos menos o meio-dia solar (min)")
+
+# 10.8 Leituras acima da potencia nominal nos canais do rastreador, antes e depois do comissionamento
+an = spark.sql(f"""SELECT id_equipamento, CASE WHEN instante_coleta_local < '2021-03-03' THEN 'antes' ELSE 'depois' END periodo, count(*) n
+    FROM {GOLD}.fato_potencia_5min WHERE id_equipamento LIKE '403000261021-%' AND flag_potencia_acima_nominal GROUP BY 1, 2""").toPandas()
+for _, r_ in an.iterrows():
+    reg("comissionamento", f"acima_nominal_{r_.id_equipamento}_{r_.periodo}", r_.n, r_.n,
+        "Leituras com flag_potencia_acima_nominal no canal do rastreador, antes ou depois de 03/03/2021")
+reg("orcamento_perdas", "cc_mais_faiman_mais_tolerancia_razao", med_.sum() / (ecf * np.where(rast_, (245 + 5) / 245, 1.03)).sum(), len(inc),
+    "Razao de somas com potencia CC, temperatura de Faiman e tolerancia no limite superior, todas as horas incluidas")
+
 ver = pd.DataFrame(V)
 spark.createDataFrame(ver).write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(f"{GOLD}.avaliacao_verificacoes")
 display(ver)
