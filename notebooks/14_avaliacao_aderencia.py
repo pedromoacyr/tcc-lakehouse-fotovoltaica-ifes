@@ -442,6 +442,8 @@ reg("atlas", "dif_media_anual_pct", (a.mean() / nclim.mean() - 1) * 100, 12, "Di
 # MAGIC cenarios do orcamento de perdas e limite fisico do INMET em mai-ago/2021.
 # MAGIC Grava tambem `avaliacao_geometria` (inclinacao, azimute e decomposicao de Erbs,
 # MAGIC modulos fixos) e `avaliacao_canal_estacao` (razao por canal e por estacao).
+# MAGIC A secao 10 confere os dados com os relatorios de comissionamento do rastreador
+# MAGIC (versao do microinversor, inicio da operacao, energia diaria) e revisa o orcamento.
 
 # COMMAND ----------
 
@@ -569,6 +571,10 @@ for tilt in [10, 15, 20, 25]:
     for az, naz in [(0, "norte"), (345, "15 graus a oeste"), (330, "30 graus a oeste"), (15, "15 graus a leste"), (30, "30 graus a leste")]:
         geo.append({"variante": "perez_dni_dhi_nasa", "inclinacao_graus": tilt, "azimute_graus": az, "orientacao": naz,
                     **avalia(poa_fixa(tilt, az, ih.dni_wh_m2.values, ih.dhi_wh_m2.values))})
+# azimute estimado em imagens de satelite (fileira dos fixos girada 7 a 11 graus; modulos voltados para o norte)
+for az, naz in [(355, "5 graus a oeste"), (350, "10 graus a oeste")]:
+    geo.append({"variante": "perez_dni_dhi_nasa", "inclinacao_graus": 15, "azimute_graus": az, "orientacao": naz,
+                **avalia(poa_fixa(15, az, ih.dni_wh_m2.values, ih.dhi_wh_m2.values))})
 eb = pvlib.irradiance.erbs(ih.ghi_wh_m2.values, spos.zenith.values, tm.dayofyear)
 geo.append({"variante": "perez_erbs_sobre_ghi_nasa", "inclinacao_graus": 15, "azimute_graus": 0, "orientacao": "norte",
             **avalia(poa_fixa(15, 0, np.nan_to_num(np.asarray(eb["dni"], float)), np.nan_to_num(np.asarray(eb["dhi"], float))))})
@@ -612,6 +618,75 @@ reg("orcamento_perdas", "rastreador_rotacao_maxima_30_razao", med_.sum() / e30.s
     "Razao de somas com rotacao maxima de 30 graus nos dias rastreando (esperada reescalada pela POA; temperatura mantida)")
 reg("orcamento_perdas", "rastreador_rotacao_maxima_30_razao_rastreando", med_[mr_.values].sum() / e30[mr_.values].sum(), int(mr_.sum()),
     "Razao dos canais do rastreador nos dias rastreando, com rotacao maxima de 30 graus")
+
+# 10) Conferencia com a documentacao do comissionamento (Matos, 2021, relatorios do Ifes)
+# 10.1 Versao do microinversor: frequencia e tensao de rede registradas
+SILVER = "fotovoltaica_ifes.silver"
+fq = spark.sql(f"""SELECT count(*) n, min(frequencia_hz) fmin, max(frequencia_hz) fmax, percentile_approx(tensao_v, 0.5) v50,
+    min(tensao_v) vmin, max(tensao_v) vmax FROM {SILVER}.usina_geracao WHERE potencia_w > 0""").toPandas().iloc[0]
+for k_, d_ in [("fmin", "Menor frequencia de rede registrada com potencia > 0 (Hz)"), ("fmax", "Maior frequencia de rede registrada com potencia > 0 (Hz)"),
+               ("v50", "Mediana da tensao de rede com potencia > 0 (V)"), ("vmin", "Menor tensao de rede com potencia > 0 (V)"), ("vmax", "Maior tensao de rede com potencia > 0 (V)")]:
+    reg("comissionamento", f"rede_{k_}", fq[k_], fq.n, d_)
+
+# 10.2 Soma dos dois canais de cada microinversor contra a saida continua de 500 W
+sab = spark.sql(f"""WITH s AS (SELECT id_microinversor, instante_coleta_local t, sum(potencia_w) tot FROM {SILVER}.usina_geracao
+    WHERE id_microinversor IN ('403000261629', '403000261021') AND potencia_w IS NOT NULL
+    GROUP BY 1, 2 HAVING count(*) = 2 AND min(potencia_w) > 0)
+    SELECT id_microinversor, count(*) n, count_if(tot > 500) n500, max(tot) mx, count(DISTINCT CASE WHEN tot > 500 THEN to_date(t) END) dias
+    FROM s GROUP BY 1""").toPandas()
+for _, r_ in sab.iterrows():
+    reg("comissionamento", f"soma_ab_{r_.id_microinversor}_leituras_acima_500w", r_.n500, r_.n, "Leituras com os dois canais gerando em que A + B passa de 500 W")
+    reg("comissionamento", f"soma_ab_{r_.id_microinversor}_dias_acima_500w", r_.dias, r_.n, "Dias com ao menos uma leitura A + B acima de 500 W")
+    reg("comissionamento", f"soma_ab_{r_.id_microinversor}_maximo_w", r_.mx, r_.n, "Maior soma A + B (W)")
+
+# 10.3 Inicio da geracao do canal B do rastreador (montagem concluida em 02/03/2021 segundo o relatorio)
+ib = spark.sql(f"""SELECT min(instante_coleta_local) t FROM {SILVER}.usina_geracao
+    WHERE id_microinversor = '403000261021' AND canal = 'B' AND potencia_w > 0""").toPandas().t.iloc[0]
+reg("comissionamento", "rastreador_canal_b_primeira_geracao_aaaammdd", int(pd.Timestamp(ib).strftime("%Y%m%d")), 1,
+    "Data da primeira leitura com potencia > 0 no canal B do microinversor do rastreador (AAAAMMDD)")
+
+# 10.4 Energia diaria contra o relatorio de iniciacao cientifica (05/03/2021 e 25/05/2021)
+ed = spark.sql(f"""SELECT date_format(to_date(instante_coleta_local), 'yyyyMMdd') d, id_microinversor, sum(potencia_w) / 12 / 1000 kwh, count(*) n
+    FROM {SILVER}.usina_geracao WHERE to_date(instante_coleta_local) IN ('2021-03-05', '2021-05-25')
+    AND id_microinversor IN ('403000261021', '403000261629') GROUP BY 1, 2""").toPandas()
+for _, r_ in ed.iterrows():
+    reg("comissionamento", f"energia_dia_{r_.d}_{r_.id_microinversor}_kwh", r_.kwh, r_.n,
+        "Soma das leituras de 5 min / 12 (kWh), silver; o relatorio informa 4,3 e 3,5 kWh (05/03) e 1,03 e 1,17 kWh (25/05) para rastreador e fixos")
+
+# 10.5 Rastreador / media dos fixos por Wp perto do meio-dia (11h-13h), antes e depois do comissionamento
+rp = spark.sql(f"""WITH c AS (SELECT f.hora_local, date(f.hora_local) data, hour(f.hora_local) h, f.id_equipamento, e.estrutura,
+        f.energia_medida_wh / e.potencia_nominal_modulo_wp ewp
+      FROM {GOLD}.fato_energia_canal_hora f JOIN {GOLD}.dim_equipamento e USING (id_equipamento)
+      WHERE f.hora_completa AND NOT f.canal_sem_geracao_no_dia),
+    r AS (SELECT hora_local, data, h, id_equipamento, ewp FROM c WHERE id_equipamento LIKE '403000261021-%'),
+    x AS (SELECT hora_local, avg(ewp) ewp_fixos, count(*) n_fixos FROM c WHERE estrutura = 'fixa' GROUP BY 1)
+    SELECT r.id_equipamento, e.estado, CASE WHEN r.data < '2021-03-03' THEN 'antes' ELSE 'depois' END periodo,
+      sum(r.ewp) / sum(x.ewp_fixos) razao, count(*) n
+    FROM r JOIN x USING (hora_local) JOIN {GOLD}.estado_rastreador_dia e USING (data)
+    WHERE x.n_fixos >= 3 AND r.h BETWEEN 11 AND 12 AND e.estado IN ('parado_referencia', 'rastreando') GROUP BY 1, 2, 3""").toPandas()
+for _, r_ in rp.iterrows():
+    reg("comissionamento", f"meio_dia_{r_.id_equipamento}_{r_.estado}_{r_.periodo}_razao_por_wp", r_.razao, r_.n,
+        "Energia por Wp do canal do rastreador / media dos fixos, 11h-13h, por estado (inclusive herdado) e periodo (antes ou depois de 03/03/2021)")
+
+# 10.6 Orcamento revisado: 275 Wp so no canal A do rastreador antes do comissionamento
+pre_ = ((inc.id_equipamento == "403000261021-A") & (inc.hora_local < "2021-03-03")).values
+e275p = e0_.copy(); e275p[pre_] = e275[pre_]
+for k_, e_ in {"rastreador_275wp_canal_a_antes_comissionamento": e275p,
+               "cc_mais_faiman_mais_275wp_antes_comissionamento": e275p / 0.95 * fT}.items():
+    reg("orcamento_perdas", f"{k_}_razao", med_.sum() / e_.sum(), len(inc),
+        "Razao de somas com o modulo de 275 Wp apenas no canal A do rastreador antes de 03/03/2021 (periodo de montagem)")
+reg("orcamento_perdas", "sem_rastreador_antes_comissionamento_razao", med_[~pre_].sum() / e0_[~pre_].sum(), int((~pre_).sum()),
+    "Razao de somas sem as horas do canal A do rastreador antes de 03/03/2021")
+reg("orcamento_perdas", "canal_a_antes_comissionamento_canal_horas", pre_.sum(), len(inc), "Canal-horas incluidas do canal A do rastreador antes de 03/03/2021")
+ecf = e0_ / 0.95 * fT
+reg("orcamento_perdas", "cc_mais_faiman_sem_canal_a_antes_comissionamento_razao", med_[~pre_].sum() / ecf[~pre_].sum(), int((~pre_).sum()),
+    "Razao de somas com potencia CC e temperatura de Faiman, sem as horas do canal A do rastreador antes de 03/03/2021")
+reg("orcamento_perdas", "cc_mais_faiman_mais_tolerancia_sem_canal_a_antes_comissionamento_razao", med_[~pre_].sum() / (ecf * np.where(rast_, (245 + 5) / 245, 1.03))[~pre_].sum(), int((~pre_).sum()),
+    "Idem, com a potencia real no limite superior da tolerancia")
+ib2 = spark.sql(f"""SELECT min(instante_coleta_local) t FROM {SILVER}.usina_geracao
+    WHERE id_microinversor = '403000261629' AND canal = 'B' AND potencia_w > 0""").toPandas().t.iloc[0]
+reg("comissionamento", "fixo_403000261629_canal_b_primeira_geracao_aaaammdd", int(pd.Timestamp(ib2).strftime("%Y%m%d")), 1,
+    "Data da primeira leitura com potencia > 0 no canal B do microinversor fixo 403000261629 (AAAAMMDD)")
 
 ver = pd.DataFrame(V)
 spark.createDataFrame(ver).write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(f"{GOLD}.avaliacao_verificacoes")
